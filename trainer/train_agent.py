@@ -54,6 +54,7 @@ TRANSLATE_DATA = {("你好世界", "english"): "Hello World", ("Good morning", "
 UNIT_DATA = {"km_miles": 0.621371, "miles_km": 1.60934, "kg_pounds": 2.20462, "pounds_kg": 0.453592, "meters_feet": 3.28084, "feet_meters": 0.3048, "celsius_fahrenheit": 1.8, "fahrenheit_celsius": 0.5556}
 
 # ======== 模拟执行 ========
+# 实际执行时应该是调用API获取结果。调用本地/远程API。
 MOCK_RESULTS = {
     "calculate_math": lambda args: {"result": str(eval(str(args.get("expression", "0")).replace("^", "**").replace("×", "*").replace("÷", "/").replace("−", "-").replace("（", "(").replace("）", ")"), {"__builtins__": {}, "math": math}))},
     "unit_converter": lambda args: {"result": round(float(args.get("value", 0)) * UNIT_DATA.get(f"{args.get('from_unit', '').lower()}_{args.get('to_unit', '').lower()}", 1), 4)},
@@ -129,6 +130,8 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
         response_mask.extend([1] * len(new_ids))
         response_old_logps.extend(new_logps)
         final_context = context + new_text
+
+        #工具调用核心代码 - Start
         calls = parse_tool_calls(new_text)
         if not calls:
             break
@@ -142,6 +145,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
             result = execute_tool(name, raw)
             result_str = (json.dumps(result, ensure_ascii=False) if result else '{"error": "tool not found"}')[:2048]  # 防止天文数字撑爆tokenizer
             messages.append({"role": "tool", "content": result_str})
+         #工具调用核心代码 - End
 
         observe_context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=not unfinished, tools=tools, open_thinking=open_thinking)
         observe_ids = tokenizer(observe_context, return_tensors="pt", add_special_tokens=False)["input_ids"][0].tolist()
@@ -179,12 +183,20 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
             all_unfinished.append(unfinished)
     return all_completions, all_contexts, all_prompt_ids, all_response_ids, all_response_masks, all_response_old_logps, all_turn_outputs, all_unfinished
 
-# ======== Reward 计算 ========
+#根据ground truth列表，判断text中是否包含gt中的内容
 def validate_gt_in_text(text, gt_list):
     text, text_num = str(text), str(text).replace(',', '')
     nums = [float(x) for x in re.findall(r'(?<![\w.])[-+]?\d+(?:\.\d+)?(?![\w.])', text_num)]
     return {g for g in gt_list if ((s := str(g).strip()) and s.lower() in text.lower()) or (re.fullmatch(r'[-+]?\d+(?:\.\d+)?', str(g).strip().replace(',', '')) and any(abs(float(str(g).strip().replace(',', '')) - n) < 1e-6 for n in nums))}
 
+# ======== Reward 计算 ========
+#reward 函数 calculate_rewards 用 5 个维度打分：
+#奖励维度 代码位置 分值 tool_call 
+#1 标签对不齐（开了标签没关） L201 -0.5 × 差值 
+#2 工具参数是否合法（在 CHECK_ARGS 里） L228-L229 加 0.5 × 对齐 
+#3 工具调用次数和 GT 所需次数差 L230-L231 -0.5 × 差 
+#4 最终回答是否包含 ground truth 答案 L234-L235 +2.5 × 覆盖率 
+#5 3 轮还没完成（还在调工具） L236 -0.5
 def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None):
     rewards = torch.zeros(len(completions), device=device)
     for idx, response in enumerate(completions):
@@ -434,9 +446,11 @@ if __name__ == "__main__":
 
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
 
+    # 参考模型REF MODEL，用来约束模型，计算KL散度，基于KL散度惩罚模型输出
     ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
     ref_model = ref_model.eval().requires_grad_(False)
 
+    # Reward模型
     reward_model = LMForRewardModel(args.reward_model_path, device=args.device, dtype=torch.float16)
     Logger(f'Loaded reward model from {args.reward_model_path}')
     # Rollout引擎
