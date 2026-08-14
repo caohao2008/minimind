@@ -94,6 +94,11 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
         logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)
 
         #核心步骤：计算奖励
+        #MiniMind 用的 reward_model 是 外部预训练好的 InternLM2-1.8B-Reward ，
+        # 它通过 成对偏好数据 + Bradley-Terry 排序损失 训练而来：给定 (prompt, chosen, rejected) 三元组，
+        # 学习让 score(chosen) > score(rejected) 。MiniMind 只负责加载和使用它打分，不负责训练。
+        # 如果你想自己训 reward model，需要收集成对偏好数据，在基座模型上加一个 ValueHead，
+        # 用 -log(sigmoid(chosen_score - rejected_score)) 作为损失训练。
         rewards = calculate_rewards(prompts, completions, reward_model).to(args.device)  # [B*num_gen]
 
         model_unwrapped = model.module if isinstance(model, DistributedDataParallel) else model
