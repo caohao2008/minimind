@@ -56,9 +56,17 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
 
     for step, batch in enumerate(loader, start=start_step + 1):
         last_step = step
+        # DPO 中 chosen 和 rejected 都是 完整的对话序列 （prompt + response），不是分离的 prompt 和 response。
+        # x 和 y 是这个完整序列的 shift 对（x = [:-1] , y = [1:] ），用于 next token prediction。
+        # mask 才是用来区分"哪些位置是 response、需要计算 loss"的关键。
+
+        # x_chosen = (提示词 + 选中回答) 完整序列（shift 后）
         x_chosen = batch['x_chosen'].to(args.device)
+        # x_rejected = (提示词 + 未选中回答) 完整序列（shift 后）
         x_rejected = batch['x_rejected'].to(args.device)
+        # y_chosen = (提示词 + 选中回答) 完整序列（shift 对齐的目标）
         y_chosen = batch['y_chosen'].to(args.device)
+        # y_rejected = (提示词 + 未选中回答) 完整序列（shift 对齐的目标）
         y_rejected = batch['y_rejected'].to(args.device)
         mask_chosen = batch['mask_chosen'].to(args.device)
         mask_rejected = batch['mask_rejected'].to(args.device)
@@ -72,10 +80,12 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
 
         with autocast_ctx:
             with torch.no_grad():
+                # ref模型（base模型）对输入提示词+选中回答或未选中回答的logits
                 ref_outputs = ref_model(x)
                 ref_logits = ref_outputs.logits
             ref_log_probs = logits_to_log_probs(ref_logits, y)
             
+            # policy模型（策略模型，本次训练更新的模型）对输入提示词+选中回答或未选中回答的logits
             outputs = model(x)
             logits = outputs.logits
             policy_log_probs = logits_to_log_probs(logits, y)
@@ -84,6 +94,7 @@ def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=
             loss = dpo_loss_val + outputs.aux_loss
             loss = loss / args.accumulation_steps
 
+        #进行梯度更新
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0:
@@ -182,9 +193,10 @@ if __name__ == "__main__":
     # ========== 5. 定义模型和参考模型 ==========
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
     Logger(f'策略模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M')
-    # 初始化参考模型（ref_model冻结），这块是和pretrain、sft训练的主要区别。新加ref_model
+    # 初始化参考模型（ref_model冻结），这块是和pretrain、sft训练的主要区别：新加ref_model
     ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
     ref_model.eval()
+    # 设置ref_model不更新
     ref_model.requires_grad_(False)
     Logger(f'参考模型总参数量：{sum(p.numel() for p in ref_model.parameters()) / 1e6:.3f} M')
     

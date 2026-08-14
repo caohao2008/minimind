@@ -49,6 +49,7 @@ def main():
     args = parser.parse_args()
     
     prompts = [
+        '李白唐诗中的床前明月光下一句是什么',
         '你有什么特长？',
         '为什么天空是蓝色的',
         '请用Python写一个计算斐波那契数列的函数',

@@ -143,6 +143,7 @@ if __name__ == "__main__":
             param.requires_grad = True
             lora_params.append(param)
         else:
+            #设置非lora参数的requires_grad为False来冻结参数
             param.requires_grad = False
     
     # ========== 6. 定义数据和优化器 ==========
