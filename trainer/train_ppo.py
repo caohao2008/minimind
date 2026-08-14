@@ -136,14 +136,30 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
             last_idx = resp_lengths - 1  # [B]
             token_rewards[torch.arange(B, device=args.device)[valid_resp], last_idx[valid_resp]] += rewards[valid_resp]  # 末尾加外部奖励
 
+            # 策略模型的label计算核心代码
+            # 主要原理：Critic 的真实 label 不是人工标注的，而是 GAE 算法从"单步奖励 + Critic 旧预测"反向倒推 
+            # 出来的 per-token Returns——末尾位置是真实奖励（RM 打分），前面位置通过 γ （折扣）和 λ （GAE 系数）
+            # 把奖励的影响"传递"回去，形成每个 token 都有的价值真值。Critic 然后用带 Clip 的 MSE 拟合这个真值，
+            # 指导 Actor 训练时的 advantage = returns - values 计算。
+
+            # 基于GAE计算得到每个token的advantage，用于策略模型更新
+            # GAE 是一个基于奖励的估计，用于计算每个时间步的奖励优势，帮助模型学习更有效率的策略
             gen_len = old_resp_values.size(1); lastgaelam = torch.zeros(B, device=args.device); advs_rev = []
+            # 倒序遍历，从末尾往开头算
             for t in reversed(range(gen_len)):
+                # next value: t+1 位置的 value，如果是最后一位就是 0
                 nv = old_resp_values[:, t + 1] if t < gen_len - 1 else 0.0
+                # TD 误差（Δ值）：当前 token 奖励 + 折扣×下一个价值 - 当前价值估计
                 delta = token_rewards[:, t] + args.gamma * nv - old_resp_values[:, t]
+                # GAE 累积：Δ + γ×λ× 上一位置的累积优势
                 lastgaelam = delta + args.gamma * args.lam * lastgaelam
                 advs_rev.append(lastgaelam)
+                # 倒回来变成正序
             advantages = torch.stack(advs_rev[::-1], dim=1)  # [B, R]
+            # ★★★ Critic 的真实 label：Returns = Advantage + 旧 Value 估计
             returns = advantages + old_resp_values  # [B, R]
+
+            # 策略模型的label计算核心代码-END
 
             adv_mean = (advantages * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
             adv_var = ((advantages - adv_mean) ** 2 * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
@@ -204,12 +220,14 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
                 ratio = torch.exp(log_ratio)
                 clipfrac = ((((ratio - 1.0).abs() > args.clip_epsilon).float() * resp_policy_mask[inds]).sum()
                             / resp_policy_mask[inds].sum().clamp(min=1))
+                # 和ref_model输出结果计算KL-divergence惩罚，并加入到PPO loss中
                 kl_ref_penalty = ((torch.exp(ref_resp_logp[inds] - mb_resp_logp) - (ref_resp_logp[inds] - mb_resp_logp) - 1.0)
                                   * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
                 policy_loss = ((torch.max(-advantages[inds] * ratio,
                                           -advantages[inds] * torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon))
                                * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
                                + args.kl_coef * kl_ref_penalty)
+                # 计算价值损失，使用 Critic 模型预测的价值与真实奖励的差异作为损失，用于价值模型更新
                 value_loss = 0.5 * (torch.max((mb_resp_values - returns[inds]) ** 2,
                                               (torch.clamp(mb_resp_values, old_resp_values[inds] - args.cliprange_value,
                                                            old_resp_values[inds] + args.cliprange_value) - returns[inds]) ** 2)
@@ -389,6 +407,7 @@ if __name__ == "__main__":
     critic_model = CriticModel(lm_config)
     critic_model.load_state_dict(state_dict, strict=False)
     critic_model = critic_model.to(args.device)
+    # reward奖励模型，直接加载的开源训练好的Reward模型。默认使用internlm2-1_8b-reward模型。
     reward_model = LMForRewardModel(args.reward_model_path, device=args.device, dtype=torch.float16)
     # Rollout引擎
     rollout_engine = create_rollout_engine(
@@ -403,12 +422,15 @@ if __name__ == "__main__":
     )
     train_ds = RLAIFDataset(args.data_path, tokenizer, max_length=(args.max_seq_len + args.max_gen_len), thinking_ratio=args.thinking_ratio)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
+    #主要是策略模型actor_model和价值模型critic_model更新模型，设置优化器，其他模型（ref_model和reward_model）保持不变。
     actor_optimizer = optim.AdamW(actor_model.parameters(), lr=args.learning_rate)
     critic_optimizer = optim.AdamW(critic_model.parameters(), lr=args.critic_learning_rate)
     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler)
     iters = len(loader_for_count)
     mb_factor = max(1, math.ceil(args.batch_size / args.mini_batch_size))
     total_optimizer_steps = math.ceil(iters * args.epochs * args.ppo_update_iters * mb_factor / args.accumulation_steps)
+    # 创建两个独立的余弦退火学习率调度器 ，分别管理 Actor 和 Critic 两个模型的学习率衰减。
+    # 让两者按各自的初始学习率（Actor 3e-7，Critic 5e-6）独立衰减到 1/10，适应"Critic 从零训练需大学习率、Actor 已预训练需小学习率"的不同需求。
     actor_scheduler = CosineAnnealingLR(actor_optimizer, T_max=total_optimizer_steps, eta_min=args.learning_rate / 10)
     critic_scheduler = CosineAnnealingLR(critic_optimizer, T_max=total_optimizer_steps, eta_min=args.critic_learning_rate / 10)
 
