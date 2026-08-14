@@ -157,6 +157,7 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
                 # 倒回来变成正序
             advantages = torch.stack(advs_rev[::-1], dim=1)  # [B, R]
             # ★★★ Critic 的真实 label：Returns = Advantage + 旧 Value 估计
+            # 要拟合的 真实 label ！它本质上是展开：Returns_t ≈ r_t + γ·r_{t+1} + γ²·r_{t+2} + ... （带折扣的累积回报）
             returns = advantages + old_resp_values  # [B, R]
 
             # 策略模型的label计算核心代码-END
@@ -240,10 +241,12 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
                 if stop_ppo:
                     loss = (policy_loss + args.vf_coef * value_loss + aux_loss) * 0.0
                 else:
+                    # 总 Loss = Actor Loss + Critic Loss × vf_coef + Aux Loss
                     loss = (policy_loss + args.vf_coef * value_loss + aux_loss) / args.accumulation_steps
                 
-                loss.backward()
+                loss.backward() # 同时传播到 Actor 和 Critic 的参数
 
+        
                 policy_loss_sum += policy_loss.item()
                 value_loss_sum += value_loss.item()
                 kl_sum += kl.item()
