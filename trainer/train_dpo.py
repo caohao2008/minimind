@@ -196,7 +196,7 @@ if __name__ == "__main__":
     # 初始化参考模型（ref_model冻结），这块是和pretrain、sft训练的主要区别：新加ref_model
     ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
     ref_model.eval()
-    # 设置ref_model不更新
+    # 设置ref_model不更新 
     ref_model.requires_grad_(False)
     Logger(f'参考模型总参数量：{sum(p.numel() for p in ref_model.parameters()) / 1e6:.3f} M')
     
