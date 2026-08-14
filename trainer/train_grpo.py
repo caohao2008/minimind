@@ -33,7 +33,8 @@ def rep_penalty(text, n=3, cap=0.5):
     grams = [tuple(toks[i:i + n]) for i in range(len(toks) - n + 1)]
     return min(cap, (len(grams) - len(set(grams))) * cap * 2 / len(grams)) if grams else 0.0
 
-
+# 规则+模型计算奖励分数：用 4 个规则维度（长度/思考/标签/重复）+ RM 打分(使用已经训练好的模型,默认internlm2-1_8b-reward模型),
+#  给每个回答算总分.
 def calculate_rewards(prompts, responses, reward_model):
     rewards = torch.zeros(len(responses), device=args.device)
 
@@ -92,6 +93,7 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
         full_mask = (outputs != tokenizer.pad_token_id).long()
         logp_pos = prompt_lens.unsqueeze(1) - 1 + torch.arange(completion_ids.size(1), device=args.device).unsqueeze(0)
 
+        #核心步骤：计算奖励
         rewards = calculate_rewards(prompts, completions, reward_model).to(args.device)  # [B*num_gen]
 
         model_unwrapped = model.module if isinstance(model, DistributedDataParallel) else model
@@ -118,9 +120,12 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
                     Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
                 Logger('='*100)
 
+        #多组回答的奖励
         grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
+        #多组回答的平均奖励
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
+        #多组回答的平均奖励优势
         advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
 
         completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
@@ -129,7 +134,9 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
         completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
 
+        #和ref_model的KL散度
         kl_div = ref_per_token_logps - per_token_logps
+        #每个token的KL散度
         per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
         ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
         if args.loss_type == "cispo":
